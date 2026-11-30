@@ -1125,6 +1125,31 @@ function leaveForm(existing) {
     data.person = data.person || state.user.name;
     data.department = staffByName(data.person)?.dept || state.user.dept;
     await saveDoc("leaves", data);
+
+    // 若為「新增（非編輯）」且類型是「臨時請假」→ 推播到 LINE 群
+    if (!existing && data.type === "adhoc") {
+      try {
+        const timeTxt = (data.period === "指定時段" && data.startTime)
+          ? `${data.period}（${data.startTime}-${data.endTime}）` : data.period;
+        const dateTxt = data.endDate && data.endDate !== data.startDate
+          ? `${data.startDate} ~ ${data.endDate}` : data.startDate;
+        const lineText =
+          `🚨 臨時請假通報\n` +
+          `${data.person}（${data.department}）\n` +
+          `${dateTxt}・${timeTxt}・${data.leaveType}\n` +
+          (data.reason ? `事由：${data.reason}\n` : "") +
+          `🔗 https://a0922019118-code.github.io/gqc-stats/`;
+        fetch("https://gqc-line-bot.betty-588.workers.dev/notify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: lineText }),
+        }).then(r => r.json()).then(res => {
+          if (res.ok) toast("已登記並通知 LINE 群");
+          else toast("LINE 通知失敗（資料已存）");
+        }).catch(() => toast("LINE 通知失敗（資料已存）"));
+      } catch (err) { console.error("LINE notify error:", err); }
+    }
+
     e.target.reset();
     if (existing) { editingLeaveId = null; render(); }
   } }, [
