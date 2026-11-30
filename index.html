@@ -1472,6 +1472,28 @@ function outingForm(existing) {
     data.department = staffByName(data.person)?.dept || state.user.dept;
     if (existing) data.id = existing.id;
     await saveDoc("outings", data);
+
+    // 新增外出（非編輯、非勾返回）→ 推播到 LINE 群
+    if (!existing && !data.returned) {
+      try {
+        const lineText =
+          `🚶 外出通報\n` +
+          `${data.person}（${data.department}）\n` +
+          `${data.date} ${data.startTime}-${data.endTime}\n` +
+          `📍 ${data.location}\n` +
+          (data.reason ? `事由：${data.reason}\n` : "") +
+          `🔗 https://a0922019118-code.github.io/gqc-stats/`;
+        fetch("https://gqc-line-bot.betty-588.workers.dev/notify", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text: lineText }),
+        }).then(r => r.json()).then(res => {
+          if (res.ok) toast("已登記並通知 LINE 群");
+          else toast("LINE 通知失敗（資料已存）");
+        }).catch(() => toast("LINE 通知失敗（資料已存）"));
+      } catch (err) { console.error("LINE notify error:", err); }
+    }
+
     e.target.reset();
     if (existing) { editingOutingId = null; render(); }
   } }, [
