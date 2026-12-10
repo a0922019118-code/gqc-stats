@@ -24,6 +24,7 @@
   --ok-soft: #dcfce7;
   --gqm: #6366f1;
   --qre: #ec4899;
+  --dqa: #14b8a6;
   --radius: 10px;
   --radius-sm: 6px;
   --shadow: 0 1px 2px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.06);
@@ -48,6 +49,7 @@
     --ok-soft: #052e16;
     --gqm: #818cf8;
     --qre: #f472b6;
+    --dqa: #2dd4bf;
     --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 1px 3px rgba(0,0,0,0.4);
   }
 }
@@ -70,6 +72,7 @@
   --ok-soft: #052e16;
   --gqm: #818cf8;
   --qre: #f472b6;
+  --dqa: #2dd4bf;
   --shadow: 0 1px 2px rgba(0,0,0,0.3), 0 1px 3px rgba(0,0,0,0.4);
 }
 * { box-sizing: border-box; }
@@ -164,6 +167,7 @@ html, body {
 }
 .chip-gqm { background: color-mix(in srgb, var(--gqm) 15%, transparent); color: var(--gqm); }
 .chip-qre { background: color-mix(in srgb, var(--qre) 15%, transparent); color: var(--qre); }
+.chip-dqa { background: color-mix(in srgb, var(--dqa) 15%, transparent); color: var(--dqa); }
 .chip-planned { background: var(--surface-2); color: var(--text-2); }
 .chip-adhoc { background: var(--danger-soft); color: var(--danger); font-weight: 600; }
 .chip-pending { background: var(--surface-2); color: var(--text-2); }
@@ -391,6 +395,9 @@ const STAFF = [
   { empId: "102773", name: "林辰瑄", dept: "QRE", role: "同仁", access: "all" },
   { empId: "102810", name: "蕭泳嘉", dept: "QRE", role: "同仁", access: "all" },
   { empId: "102911", name: "蔡宜助", dept: "QRE", role: "同仁", access: "all" },
+  { empId: "102111", name: "胡華良", dept: "DQA", role: "同仁", access: "all" },
+  { empId: "101563", name: "林宗憲", dept: "DQA", role: "同仁", access: "all" },
+  { empId: "101824", name: "楊鎮遠", dept: "DQA", role: "同仁", access: "all" },
   { empId: "100834", name: "陳碧珠", dept: "兼任", role: "助理", access: "leave-only" },
 ];
 const EMAIL_DOMAIN = "gqc.local"; // 僅 Firebase 內部用，非真實 email
@@ -407,6 +414,7 @@ function emailToEmpId(email) {
 const EXPENSE_CATEGORIES = {
   GQM: ["管—運費"],
   QRE: ["管—修繕費", "管—其他費用"],
+  DQA: ["管—其他費用"],
 };
 
 const LEAVE_TYPES = ["特休", "事假", "病假", "喪假", "婚假", "產假", "其他"];
@@ -491,6 +499,7 @@ function staffByName(name) {
 function deptChip(dept) {
   if (dept === "GQM") return el("span", { class: "chip chip-gqm" }, "GQM");
   if (dept === "QRE") return el("span", { class: "chip chip-qre" }, "QRE");
+  if (dept === "DQA") return el("span", { class: "chip chip-dqa" }, "DQA");
   return el("span", { class: "chip" }, dept || "");
 }
 function toast(msg) {
@@ -986,6 +995,9 @@ function renderDashboard(root) {
   const monthExpensesQRE = state.data.expenses
     .filter(r => r.department === "QRE" && isDateInMonth(r.date, thisMonth))
     .reduce((s, r) => s + (Number(r.amount) || 0), 0);
+  const monthExpensesDQA = state.data.expenses
+    .filter(r => r.department === "DQA" && isDateInMonth(r.date, thisMonth))
+    .reduce((s, r) => s + (Number(r.amount) || 0), 0);
   const pendingTasks = state.data.tasks.filter(r =>
     r.status !== "completed"
   ).length;
@@ -1012,9 +1024,10 @@ function renderDashboard(root) {
       "本月費用執行",
       el("span", { class: "count" }, thisMonth),
     ]),
-    el("div", { class: "grid grid-2" }, [
+    el("div", { class: "grid grid-3" }, [
       stat("GQM・管—運費", "$" + monthExpensesGQM.toLocaleString()),
       stat("QRE・管—修繕+其他", "$" + monthExpensesQRE.toLocaleString()),
+      stat("DQA・管—其他費用", "$" + monthExpensesDQA.toLocaleString()),
     ]),
   ]);
   root.appendChild(expenseCard);
@@ -1343,7 +1356,7 @@ function leaveDaysInMonth(r, month) {
   return Math.max(0, days);
 }
 function leaveList() {
-  const filterOpts = ["GQM", "QRE"];
+  const filterOpts = ["GQM", "QRE", "DQA"];
   const bar = el("div", { class: "filter-bar" }, [
     el("select", { onchange: (e) => { leaveFilter.dept = e.target.value; render(); }, value: leaveFilter.dept || "" }, [
       option("", "全部部門"),
@@ -1470,6 +1483,7 @@ function overtimeSummary() {
   const total = rows.reduce((s, r) => s + (Number(r.hours) || 0), 0);
   const gqm = rows.filter(r => r.department === "GQM").reduce((s, r) => s + (Number(r.hours) || 0), 0);
   const qre = rows.filter(r => r.department === "QRE").reduce((s, r) => s + (Number(r.hours) || 0), 0);
+  const dqa = rows.filter(r => r.department === "DQA").reduce((s, r) => s + (Number(r.hours) || 0), 0);
   const byPerson = {};
   rows.forEach(r => byPerson[r.person] = (byPerson[r.person] || 0) + (Number(r.hours) || 0));
   const topPerson = Object.entries(byPerson).sort((a, b) => b[1] - a[1])[0];
@@ -1481,8 +1495,10 @@ function overtimeSummary() {
       stat("總時數", total.toFixed(1)),
       stat("GQM", gqm.toFixed(1)),
       stat("QRE", qre.toFixed(1)),
-      stat("最多者", topPerson ? topPerson[0] : "-", topPerson ? topPerson[1].toFixed(1) + " 小時" : ""),
+      stat("DQA", dqa.toFixed(1)),
     ]),
+    topPerson ? el("div", { style: "margin-top:8px;color:var(--text-2);font-size:13px;" },
+      `最多者：${topPerson[0]}（${topPerson[1].toFixed(1)} 小時）`) : null,
   ]);
 }
 function overtimeList() {
@@ -1491,6 +1507,7 @@ function overtimeList() {
       option("", "全部部門"),
       option("GQM", "GQM", overtimeFilter.dept === "GQM"),
       option("QRE", "QRE", overtimeFilter.dept === "QRE"),
+      option("DQA", "DQA", overtimeFilter.dept === "DQA"),
     ]),
     el("select", { onchange: (e) => { overtimeFilter.person = e.target.value; render(); } }, [
       option("", "全部人員"),
@@ -1620,6 +1637,8 @@ function outingSummary() {
   const rows = state.data.outings.filter(r => isDateInMonth(r.date, month));
   const gqm = rows.filter(r => r.department === "GQM").length;
   const qre = rows.filter(r => r.department === "QRE").length;
+  const dqa = rows.filter(r => r.department === "DQA").length;
+  const todayOut = state.data.outings.filter(r => r.date === today() && !r.returned).length;
   return el("div", { class: "card" }, [
     el("h3", {}, "本月外出統計"),
     monthNav(() => render()),
@@ -1627,8 +1646,10 @@ function outingSummary() {
       stat("總次數", rows.length),
       stat("GQM", gqm),
       stat("QRE", qre),
-      stat("今日在外", state.data.outings.filter(r => r.date === today() && !r.returned).length),
+      stat("DQA", dqa),
     ]),
+    el("div", { style: "margin-top:8px;color:var(--text-2);font-size:13px;" },
+      `今日在外：${todayOut} 人`),
   ]);
 }
 function outingList() {
@@ -1637,6 +1658,7 @@ function outingList() {
       option("", "全部部門"),
       option("GQM", "GQM", outingFilter.dept === "GQM"),
       option("QRE", "QRE", outingFilter.dept === "QRE"),
+      option("DQA", "DQA", outingFilter.dept === "DQA"),
     ]),
     el("select", { onchange: (e) => { outingFilter.person = e.target.value; render(); } }, [
       option("", "全部人員"),
@@ -1703,7 +1725,7 @@ function renderExpenses(root) {
   root.appendChild(expenseList());
 }
 function expenseForm(existing) {
-  const defaultDept = state.user.dept === "QRE" ? "QRE" : "GQM";
+  const defaultDept = EXPENSE_CATEGORIES[state.user.dept] ? state.user.dept : "GQM";
   const availableCats = EXPENSE_CATEGORIES[defaultDept] || EXPENSE_CATEGORIES.GQM;
   const f = existing || {
     date: today(), category: availableCats[0], amount: "", reason: "",
@@ -1752,10 +1774,11 @@ function expenseSummary() {
   return el("div", { class: "card" }, [
     el("h3", {}, "本月費用統計"),
     monthNav(() => render()),
-    el("div", { class: "grid grid-3" }, [
-      stat("GQM・管—運費", "$" + sum(r => r.category === "管—運費").toLocaleString()),
-      stat("QRE・管—修繕費", "$" + sum(r => r.category === "管—修繕費").toLocaleString()),
-      stat("QRE・管—其他費用", "$" + sum(r => r.category === "管—其他費用").toLocaleString()),
+    el("div", { class: "grid grid-4" }, [
+      stat("GQM・管—運費", "$" + sum(r => r.department === "GQM" && r.category === "管—運費").toLocaleString()),
+      stat("QRE・管—修繕費", "$" + sum(r => r.department === "QRE" && r.category === "管—修繕費").toLocaleString()),
+      stat("QRE・管—其他費用", "$" + sum(r => r.department === "QRE" && r.category === "管—其他費用").toLocaleString()),
+      stat("DQA・管—其他費用", "$" + sum(r => r.department === "DQA" && r.category === "管—其他費用").toLocaleString()),
     ]),
   ]);
 }
@@ -1765,6 +1788,7 @@ function expenseList() {
       option("", "全部部門"),
       option("GQM", "GQM", expenseFilter.dept === "GQM"),
       option("QRE", "QRE", expenseFilter.dept === "QRE"),
+      option("DQA", "DQA", expenseFilter.dept === "DQA"),
     ]),
     el("select", { onchange: (e) => { expenseFilter.category = e.target.value; render(); } }, [
       option("", "全部科目"),
@@ -1899,6 +1923,7 @@ function taskForm(existing) {
         quickBtn("👥 全團隊", () => true),
         quickBtn("GQM 全部", s => s.dept === "GQM"),
         quickBtn("QRE 全部", s => s.dept === "QRE"),
+        quickBtn("DQA 全部", s => s.dept === "DQA"),
         el("button", { type: "button", class: "btn btn-sm", onclick: () => setAssignees([]) }, "清空"),
         el("button", { type: "button", class: "btn btn-sm", onclick: () => setAssignees([state.user.name]) }, "僅自己"),
       ]),
@@ -1997,6 +2022,7 @@ function taskList() {
       option("", "全部部門"),
       option("GQM", "GQM", taskFilter.dept === "GQM"),
       option("QRE", "QRE", taskFilter.dept === "QRE"),
+      option("DQA", "DQA", taskFilter.dept === "DQA"),
     ]),
     el("select", { onchange: (e) => { taskFilter.person = e.target.value; render(); } }, [
       option("", "全部負責人"),
