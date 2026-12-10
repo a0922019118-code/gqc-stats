@@ -727,8 +727,105 @@ function openChangePassword() {
 }
 
 // ============ 主渲染 ============
+// ============ 每日自動推播 LINE ============
+async function maybeDailyPush() {
+  if (!state.db) return;
+  const now = new Date();
+  if (now.getHours() < 6) return;  // 06:00 前不推
+
+  const pad = n => String(n).padStart(2, "0");
+  const todayLocal = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+
+  // 檢查今天是否已推
+  const pushDocRef = state.db.collection("_system").doc("dailyPush");
+  let lastPushDate = "";
+  try {
+    const snap = await pushDocRef.get();
+    if (snap.exists) lastPushDate = snap.data().lastPushDate || "";
+  } catch (e) {
+    console.error("[dailyPush] read failed", e);
+    return;
+  }
+  if (lastPushDate === todayLocal) return;
+
+  // 組今日清單
+  const leaves = state.data.leaves.filter(r => r.startDate <= todayLocal && todayLocal <= r.endDate);
+  const outings = state.data.outings.filter(r => r.date === todayLocal);
+  const overtime = state.data.overtime.filter(r => r.date === todayLocal);
+
+  // 三個都沒有就不推（不卡位，留給之後有人登記時再觸發）
+  if (leaves.length + outings.length + overtime.length === 0) return;
+
+  // 卡位：先寫「今天推過」避免重複
+  try {
+    await pushDocRef.set({
+      lastPushDate: todayLocal,
+      pushedAt: now.toISOString(),
+      pushedBy: state.user.name,
+    });
+  } catch (e) {
+    console.error("[dailyPush] mark failed", e);
+    return;
+  }
+
+  // 組訊息
+  const weekDay = ["日","一","二","三","四","五","六"][now.getDay()];
+  const mmdd = todayLocal.slice(5);
+  const lines = [`☀️ ${mmdd} (${weekDay}) 今日狀態`, "─────────────"];
+
+  if (leaves.length > 0) {
+    lines.push("【請假】");
+    leaves.forEach(r => {
+      const periodTxt = (r.period === "指定時段" && r.startTime)
+        ? `${r.startTime}-${r.endTime}`
+        : r.period;
+      lines.push(`• ${r.person}（${r.department}） ${periodTxt} ${r.leaveType}`);
+    });
+    lines.push("");
+  }
+
+  if (outings.length > 0) {
+    lines.push("【外出】");
+    outings.forEach(r => {
+      const timeTxt = r.startTime ? `${r.startTime}${r.endTime ? "-" + r.endTime : ""}` : "";
+      const loc = r.location ? ` ${r.location}` : "";
+      const reason = r.reason ? `・${r.reason}` : "";
+      lines.push(`• ${r.person}（${r.department}） ${timeTxt}${loc}${reason}`);
+    });
+    lines.push("");
+  }
+
+  if (overtime.length > 0) {
+    lines.push("【加班】");
+    overtime.forEach(r => {
+      lines.push(`• ${r.person}（${r.department}） ${r.startTime}-${r.endTime} (${r.hours}小時)`);
+    });
+  }
+
+  const text = lines.join("\n").trim();
+
+  // 推 LINE
+  try {
+    await fetch("https://gqc-line-bot.betty-588.workers.dev/notify", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    console.log("[dailyPush] sent");
+  } catch (e) {
+    console.error("[dailyPush] push failed", e);
+  }
+}
+
 function render() {
   if (!state.user) { renderIdentityPicker(); return; }
+
+  // 資料都 loaded 完畢且今天還沒推過 → 觸發自動推播
+  if (!state._dailyPushChecked && Object.values(state.loaded).every(v => v)) {
+    state._dailyPushChecked = true;
+    maybeDailyPush();
+  }
+
   const app = $("#app");
   app.innerHTML = "";
 
