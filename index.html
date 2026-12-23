@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>品質中心 日常統計</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<script charset="utf-8" src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
 <style>
 :root {
   --bg: #fafafa;
@@ -218,7 +219,7 @@ html, body {
 .list-item .title-line { font-weight: 600; color: var(--text); font-size: 13px; margin-bottom: 2px; }
 .list-item .meta { font-size: 12px; color: var(--text-2); }
 .list-item .meta-chips { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
-.list-item .actions { display: flex; gap: 4px; }
+.list-item .actions { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
 
 .filter-bar {
   display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 10px;
@@ -326,6 +327,7 @@ const firebaseConfig = {
   appId: "1:500991163715:web:082e5a717213f0aa3d43f6"
 };
 
+
 const app = initializeApp(firebaseConfig);
 const auth = getAuth(app);
 const fs = getFirestore(app);
@@ -333,7 +335,6 @@ const fs = getFirestore(app);
 // 把 Firebase API 包成跟原本 Claude db capability 相容的介面
 window._fb = {
   auth, fs,
-  // 第一次登入：若該工號未註冊，自動用工號當密碼 createUser
   async signInByEmpId(empId, password) {
     const email = `${empId}@gqc.local`;
     try {
@@ -341,13 +342,11 @@ window._fb = {
       return { ok: true };
     } catch (e) {
       if (e.code === "auth/user-not-found" || e.code === "auth/invalid-credential" || e.code === "auth/invalid-login-credentials") {
-        // 嘗試建新帳號（只在密碼 == 工號 時）
         if (password === empId) {
           try {
             await createUserWithEmailAndPassword(auth, email, empId);
             return { ok: true, created: true };
           } catch (e2) {
-            // 若 createUser 失敗（例如帳號其實存在但密碼錯），再試一次登入
             try {
               await signInWithEmailAndPassword(auth, email, password);
               return { ok: true };
@@ -400,7 +399,336 @@ const STAFF = [
   { empId: "101824", name: "楊鎮遠", dept: "DQA", role: "同仁", access: "all" },
   { empId: "100834", name: "陳碧珠", dept: "兼任", role: "助理", access: "leave-only" },
 ];
-const EMAIL_DOMAIN = "gqc.local"; // 僅 Firebase 內部用，非真實 email
+const EMAIL_DOMAIN = "gqc.local";
+
+// ============ LIFF 設定與通知（無 Cloudflare Worker） ============
+const LIFF_ID = "2013359355-M5FgH24V";
+const SITE_URL = "https://a0922019118-code.github.io/gqc-stats/";
+const ALWAYS_PICK_GROUP = false;
+const AUTO_CLOSE_AFTER_SEND = true;
+
+let _liffReady = false;
+let _liffInitPromise = null;
+let _liffLastError = "";
+let _liffDiag = { inClient: false, ctxType: "unknown", canSend: false, lastSendErr: "" };
+
+function getAppUrl() {
+  return LIFF_ID ? `https://liff.line.me/${LIFF_ID}` : SITE_URL;
+}
+
+function updateLiffDiag() {
+  if (!_liffReady || !window.liff) return _liffDiag;
+  let inClient = false;
+  let ctxType = "none";
+  let canSend = false;
+  try { inClient = !!liff.isInClient(); } catch (e) {}
+  try {
+    const ctx = liff.getContext();
+    ctxType = (ctx && ctx.type) ? ctx.type : "none";
+  } catch (e) {}
+  try { canSend = !!liff.isApiAvailable("sendMessages"); } catch (e) {}
+  _liffDiag = { ..._liffDiag, inClient, ctxType, canSend };
+  return _liffDiag;
+}
+
+function hasChatWriteScope() {
+  if (!_liffReady || !window.liff) return false;
+  try {
+    const ctx = liff.getContext();
+    if (ctx && Array.isArray(ctx.scope) && ctx.scope.includes("chat_message.write")) {
+      return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function getLiffStatusInfo() {
+  if (!_liffReady) {
+    return { text: _liffLastError ? `LIFF 初始化失敗` : "LIFF 連線中…", cls: "chip" };
+  }
+  const d = updateLiffDiag();
+  const inGroup = d.ctxType === "group" || d.ctxType === "room";
+  const hasScope = hasChatWriteScope();
+
+  if (d.inClient && inGroup && (d.canSend || hasScope) && !ALWAYS_PICK_GROUP) {
+    return { text: "🟢 群組連線｜送出自動傳回", cls: "chip chip-completed" };
+  }
+  if (!d.inClient) {
+    return { text: "🟡 外部瀏覽器｜送出需選群", cls: "chip chip-onhold" };
+  }
+  if (!inGroup) {
+    return { text: `🟡 非群組開啟（${d.ctxType}）｜需選群`, cls: "chip chip-onhold" };
+  }
+  if (!d.canSend && !hasScope) {
+    return { text: "🟠 缺傳訊權限｜需 chat_message.write", cls: "chip chip-adhoc" };
+  }
+  return { text: "🟡 手動選群模式", cls: "chip chip-onhold" };
+}
+
+function updateLiffStatusBadge() {
+  const badge = document.getElementById("liff-status-badge");
+  if (!badge) return;
+  const info = getLiffStatusInfo();
+  badge.className = info.cls;
+  badge.textContent = info.text;
+}
+
+function initLiff() {
+  if (_liffReady) return Promise.resolve(true);
+  if (_liffInitPromise) return _liffInitPromise;
+  _liffInitPromise = (async () => {
+    if (!window.liff || !LIFF_ID) {
+      _liffLastError = "SDK 未載入或 LIFF_ID 空白";
+      console.warn("[LIFF]", _liffLastError);
+      _liffInitPromise = null;
+      updateLiffStatusBadge();
+      return false;
+    }
+    try {
+      await liff.init({ liffId: LIFF_ID });
+      _liffReady = true;
+      _liffLastError = "";
+      updateLiffDiag();
+      updateLiffStatusBadge();
+      return true;
+    } catch (e) {
+      _liffLastError = (e && e.message) ? e.message : String(e);
+      console.error("[LIFF] init failed:", e);
+      _liffInitPromise = null;
+      updateLiffStatusBadge();
+      return false;
+    }
+  })();
+  return _liffInitPromise;
+}
+
+function getAutoSendBlockReason() {
+  if (!_liffReady) return `LIFF 尚未就緒（${_liffLastError || "SDK 未初始化"}）`;
+  if (ALWAYS_PICK_GROUP) return "目前已設為 ALWAYS_PICK_GROUP = true（手動選群）";
+  const d = updateLiffDiag();
+  if (!d.inClient) return "目前不是在 LINE App 內開啟（請改從群組點擊 LIFF 連結）";
+  if (d.ctxType !== "group" && d.ctxType !== "room") {
+    return `開啟來源不是群組（偵測為 ${d.ctxType}，請從群組聊天室點擊 LIFF 連結）`;
+  }
+  if (!d.canSend && !hasChatWriteScope()) {
+    return "缺少 sendMessages 權限（請確認後台 Scopes 已勾選 chat_message.write 並重新授權）";
+  }
+  return "";
+}
+
+function buildLeaveLineText(data) {
+  const timeTxt = (data.period === "指定時段" && data.startTime)
+    ? `${data.period}（${data.startTime}-${data.endTime}）` : data.period;
+  const dateTxt = data.endDate && data.endDate !== data.startDate
+    ? `${data.startDate} ~ ${data.endDate}` : data.startDate;
+  return (
+    `🚨 臨時請假通報\n` +
+    `${data.person}（${data.department}）\n` +
+    `${dateTxt}・${timeTxt}・${data.leaveType}\n` +
+    (data.reason ? `事由：${data.reason}\n` : "") +
+    `🔗 ${getAppUrl()}`
+  );
+}
+
+function buildOutingLineText(data) {
+  const timeTxt = data.startTime ? `${data.startTime}${data.endTime ? "-" + data.endTime : ""}` : "";
+  return (
+    `🚶 外出通報\n` +
+    `${data.person}（${data.department}）\n` +
+    `${data.date}${timeTxt ? " " + timeTxt : ""}\n` +
+    (data.location ? `📍 ${data.location}\n` : "") +
+    (data.reason ? `事由：${data.reason}\n` : "") +
+    `🔗 ${getAppUrl()}`
+  );
+}
+
+function buildLineFlexMessage(text) {
+  const raw = (text || "").trim();
+  const urlMatch = raw.match(/🔗\s*(https?:\/\/[^\s]+)/);
+  const cleanText = (urlMatch ? raw.replace(/\n?🔗\s*https?:\/\/[^\s]+/, "") : raw).trim() || "GQC日常統計系統通知";
+  const btnUrl = getAppUrl();
+  const titleLine = (cleanText.split("\n")[0] || "GQC日常統計系統通知").slice(0, 120);
+  return {
+    type: "flex",
+    altText: titleLine,
+    contents: {
+      type: "bubble",
+      body: {
+        type: "box",
+        layout: "vertical",
+        contents: [{ type: "text", text: cleanText, wrap: true, size: "sm", color: "#111827" }],
+      },
+      footer: {
+        type: "box",
+        layout: "vertical",
+        contents: [
+          {
+            type: "button",
+            style: "primary",
+            color: "#0f766e",
+            height: "sm",
+            action: { type: "uri", label: "進入GQC日常統計系統", uri: btnUrl },
+          },
+        ],
+      },
+    },
+  };
+}
+
+function fallbackCopy(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try {
+    document.execCommand("copy");
+    toast("已複製，可直接貼到 LINE 群組");
+  } catch (e) {
+    toast("複製失敗，請手動選取複製");
+  }
+  ta.remove();
+}
+
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text)
+      .then(() => toast("已複製，可直接貼到 LINE 群組"))
+      .catch(() => fallbackCopy(text));
+  } else {
+    fallbackCopy(text);
+  }
+}
+
+async function notifyLineViaLiff(text) {
+  await initLiff();
+  const reason = getAutoSendBlockReason();
+
+  if (!reason) {
+    try {
+      await liff.sendMessages([buildLineFlexMessage(text)]);
+      _liffDiag.lastSendErr = "";
+      toast("已登記並自動傳回本群組");
+      if (AUTO_CLOSE_AFTER_SEND && liff.isInClient()) {
+        setTimeout(() => { try { liff.closeWindow(); } catch (e) {} }, 800);
+      }
+      return true;
+    } catch (flexErr) {
+      const flexMsg = (flexErr && flexErr.message) ? flexErr.message : String(flexErr);
+      console.warn("[LIFF] Flex sendMessages failed, retry plain text:", flexErr);
+
+      try {
+        await liff.sendMessages([{ type: "text", text }]);
+        _liffDiag.lastSendErr = "";
+        toast("已登記並以純文字自動傳回本群組");
+        if (AUTO_CLOSE_AFTER_SEND && liff.isInClient()) {
+          setTimeout(() => { try { liff.closeWindow(); } catch (e) {} }, 800);
+        }
+        return true;
+      } catch (txtErr) {
+        const txtMsg = (txtErr && txtErr.message) ? txtErr.message : String(txtErr);
+        _liffDiag.lastSendErr = `Flex失敗：${flexMsg}；純文字失敗：${txtMsg}`;
+        console.error("[LIFF] Plain text sendMessages failed:", txtErr);
+        openLineShareModal(text, _liffDiag.lastSendErr);
+        return false;
+      }
+    }
+  }
+
+  _liffDiag.lastSendErr = reason;
+  openLineShareModal(text, reason);
+  return false;
+}
+
+async function resendLineNotification(text) {
+  await initLiff();
+  if (!getAutoSendBlockReason()) {
+    if (confirm("偵測到目前在 LINE 群組內，要直接自動傳回本群組嗎？\n（按「取消」可改為手動選群或複製文字）")) {
+      await notifyLineViaLiff(text);
+      return;
+    }
+    openLineShareModal(text, "已切換為手動選群或複製文字");
+    return;
+  }
+  openLineShareModal(text);
+}
+
+function openLineShareModal(text, diagNote) {
+  const old = document.getElementById("liff-share-overlay");
+  if (old) old.remove();
+
+  const overlay = el("div", {
+    id: "liff-share-overlay",
+    class: "identity-overlay",
+    onclick: (e) => { if (e.target === overlay) overlay.remove(); },
+  });
+
+  const handleShare = async () => {
+    const ok = await initLiff();
+    if (!ok) {
+      toast("LIFF 尚未就緒，請先點「複製文字」");
+      return;
+    }
+    if (!liff.isLoggedIn()) {
+      liff.login({ redirectUri: SITE_URL });
+      return;
+    }
+    if (!liff.isApiAvailable("shareTargetPicker")) {
+      toast("目前環境不支援選擇群組（請確認後台已開啟 Share target picker）");
+      return;
+    }
+    try {
+      const res = await liff.shareTargetPicker([buildLineFlexMessage(text)]);
+      if (res) {
+        overlay.remove();
+        toast("已傳送到 LINE 群組");
+      } else {
+        toast("已取消傳送（可點列表上的「傳 LINE」補傳）");
+      }
+    } catch (e) {
+      console.warn("[LIFF] shareTargetPicker Flex failed, retry plain text:", e);
+      try {
+        const res2 = await liff.shareTargetPicker([{ type: "text", text }]);
+        if (res2) {
+          overlay.remove();
+          toast("已以純文字傳送到 LINE 群組");
+        } else {
+          toast("已取消傳送（可點列表上的「傳 LINE」補傳）");
+        }
+      } catch (e2) {
+        console.error("[LIFF] shareTargetPicker error:", e2);
+        toast("傳送失敗：" + (e2.message || "請改用複製文字"));
+      }
+    }
+  };
+
+  const noteText = diagNote || _liffDiag.lastSendErr || getAutoSendBlockReason();
+  const diagEl = noteText
+    ? el("div", {
+        style: "font-size:11px;color:var(--warn);background:var(--warn-soft);padding:6px 8px;border-radius:6px;margin:0 0 10px;line-height:1.4;",
+      }, `未自動傳回原因：${noteText}`)
+    : null;
+
+  const preview = el("pre", {
+    style: "white-space:pre-wrap;background:var(--surface-2);padding:10px;border-radius:6px;font-size:12px;margin:0 0 12px;font-family:inherit;color:var(--text);",
+  }, text);
+
+  const box = el("div", { class: "identity-box", style: "max-width:440px;" }, [
+    el("h2", { style: "font-size:16px;margin-bottom:6px;" }, "傳送到 LINE 群組"),
+    el("p", { style: "font-size:12px;margin-bottom:10px;" }, "資料已儲存。請點擊下方按鈕以你的 LINE 帳號發出通報（不扣官方帳號額度）："),
+    diagEl,
+    preview,
+    el("div", { style: "display:flex;gap:8px;justify-content:flex-end;flex-wrap:wrap;" }, [
+      el("button", { class: "btn", onclick: () => overlay.remove() }, "略過"),
+      el("button", { class: "btn", onclick: () => copyText(text) }, "複製文字"),
+      el("button", { class: "btn btn-primary", onclick: handleShare }, "選擇 LINE 群組傳送"),
+    ]),
+  ]);
+  overlay.appendChild(box);
+  document.body.appendChild(overlay);
+}
+
 function staffByEmpId(id) {
   if (!id) return null;
   return STAFF.find(s => s.empId === String(id).trim());
@@ -428,7 +756,7 @@ const TASK_STATUS = [
 
 // ============ 狀態 ============
 let state = {
-  user: null,            // 當前使用者 (STAFF 中的一項)
+  user: null,
   tab: "dashboard",
   db: null,
   data: {
@@ -522,7 +850,6 @@ async function initDb() {
     await new Promise(res => window.addEventListener("fb-ready", res, { once: true }));
   }
   state.db = window._fb;
-  // 監聽 Google 登入狀態
   window._fb.onAuthChange((user) => {
     if (!user) {
       state.user = null;
@@ -576,7 +903,7 @@ function subscribeCollections() {
   }, 10000);
 }
 async function saveDoc(col, data) {
-  if (!state.db) return;
+  if (!state.db) return false;
   const id = data.id || newId(col);
   const payload = { ...data, id };
   if (!payload.createdAt) payload.createdAt = new Date().toISOString();
@@ -584,8 +911,10 @@ async function saveDoc(col, data) {
   try {
     await state.db.collection(col).doc(id).set(payload);
     toast(data.id ? "已更新" : "已登記");
+    return true;
   } catch (e) {
     toast("儲存失敗：" + (e.message || ""));
+    return false;
   }
 }
 async function deleteDoc(col, id) {
@@ -606,7 +935,7 @@ function toCSV(rows, columns) {
     const s = (v == null ? "" : String(v)).replace(/"/g, '""');
     return /[,"\n]/.test(s) ? `"${s}"` : s;
   }).join(",")).join("\n");
-  return "﻿" + header + "\n" + body;
+  return "\uFEFF" + header + "\n" + body;
 }
 function download(name, content, mime = "text/csv;charset=utf-8") {
   const blob = new Blob([content], { type: mime });
@@ -628,7 +957,6 @@ async function doLogin(empId, password) {
   const staff = staffByEmpId(empId);
   if (!staff) { toast("工號不在名單內"); return; }
   if (password.length < 6) {
-    // Firebase 密碼至少 6 碼；若預設工號是 6 碼以上，第一次用工號當密碼 OK
     toast("密碼至少 6 碼");
     return;
   }
@@ -736,123 +1064,29 @@ function openChangePassword() {
 }
 
 // ============ 主渲染 ============
-// ============ 每日自動推播 LINE ============
-async function maybeDailyPush() {
-  if (!state.db) return;
-  const now = new Date();
-  if (now.getHours() < 6) return;  // 06:00 前不推
-
-  const pad = n => String(n).padStart(2, "0");
-  const todayLocal = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
-
-  // 檢查今天是否已推
-  const pushDocRef = state.db.collection("_system").doc("dailyPush");
-  let lastPushDate = "";
-  try {
-    const snap = await pushDocRef.get();
-    if (snap.exists) lastPushDate = snap.data().lastPushDate || "";
-  } catch (e) {
-    console.error("[dailyPush] read failed", e);
-    return;
-  }
-  if (lastPushDate === todayLocal) return;
-
-  // 組今日清單
-  const leaves = state.data.leaves.filter(r => r.startDate <= todayLocal && todayLocal <= r.endDate);
-  const outings = state.data.outings.filter(r => r.date === todayLocal);
-  const overtime = state.data.overtime.filter(r => r.date === todayLocal);
-
-  // 三個都沒有就不推（不卡位，留給之後有人登記時再觸發）
-  if (leaves.length + outings.length + overtime.length === 0) return;
-
-  // 卡位：先寫「今天推過」避免重複
-  try {
-    await pushDocRef.set({
-      lastPushDate: todayLocal,
-      pushedAt: now.toISOString(),
-      pushedBy: state.user.name,
-    });
-  } catch (e) {
-    console.error("[dailyPush] mark failed", e);
-    return;
-  }
-
-  // 組訊息
-  const weekDay = ["日","一","二","三","四","五","六"][now.getDay()];
-  const mmdd = todayLocal.slice(5);
-  const lines = [`☀️ ${mmdd} (${weekDay}) 今日狀態`, "─────────────"];
-
-  if (leaves.length > 0) {
-    lines.push("【請假】");
-    leaves.forEach(r => {
-      const periodTxt = (r.period === "指定時段" && r.startTime)
-        ? `${r.startTime}-${r.endTime}`
-        : r.period;
-      lines.push(`• ${r.person}（${r.department}） ${periodTxt} ${r.leaveType}`);
-    });
-    lines.push("");
-  }
-
-  if (outings.length > 0) {
-    lines.push("【外出】");
-    outings.forEach(r => {
-      const timeTxt = r.startTime ? `${r.startTime}${r.endTime ? "-" + r.endTime : ""}` : "";
-      const loc = r.location ? ` ${r.location}` : "";
-      const reason = r.reason ? `・${r.reason}` : "";
-      lines.push(`• ${r.person}（${r.department}） ${timeTxt}${loc}${reason}`);
-    });
-    lines.push("");
-  }
-
-  if (overtime.length > 0) {
-    lines.push("【加班】");
-    overtime.forEach(r => {
-      lines.push(`• ${r.person}（${r.department}） ${r.startTime}-${r.endTime} (${r.hours}小時)`);
-    });
-  }
-
-  const text = lines.join("\n").trim();
-
-  // 推 LINE
-  try {
-    await fetch("https://gqc-line-bot.betty-588.workers.dev/notify", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text }),
-    });
-    console.log("[dailyPush] sent");
-  } catch (e) {
-    console.error("[dailyPush] push failed", e);
-  }
-}
-
 function render() {
   if (!state.user) { renderIdentityPicker(); return; }
-
-  // 資料都 loaded 完畢且今天還沒推過 → 觸發自動推播
-  if (!state._dailyPushChecked && Object.values(state.loaded).every(v => v)) {
-    state._dailyPushChecked = true;
-    maybeDailyPush();
-  }
 
   const app = $("#app");
   app.innerHTML = "";
 
-  // Header
+  const liffInfo = getLiffStatusInfo();
   const header = el("div", { class: "header" }, [
     el("div", { class: "title" }, [
       el("span", { class: "dot" }),
       "品質中心 日常統計",
     ]),
-    el("div", { class: "user-badge" }, [
-      el("span", {}, `${state.user.name}（${state.user.dept}・${state.user.role}）`),
-      el("button", { onclick: openChangePassword, title: "改密碼", style: "margin-left:8px;" }, "改密碼"),
-      el("button", { onclick: signOutUser, title: "登出" }, "登出"),
+    el("div", { style: "display:flex;align-items:center;gap:8px;flex-wrap:wrap;" }, [
+      el("span", { id: "liff-status-badge", class: liffInfo.cls, style: "font-size:11px;white-space:nowrap;" }, liffInfo.text),
+      el("div", { class: "user-badge" }, [
+        el("span", {}, `${state.user.name}（${state.user.dept}・${state.user.role}）`),
+        el("button", { onclick: openChangePassword, title: "改密碼", style: "margin-left:8px;" }, "改密碼"),
+        el("button", { onclick: signOutUser, title: "登出" }, "登出"),
+      ]),
     ]),
   ]);
   app.appendChild(header);
 
-  // Tabs
   const tabs = tabsForUser();
   const tabBar = el("div", { class: "tabs" },
     tabs.map(t => el("button", {
@@ -862,7 +1096,6 @@ function render() {
   );
   app.appendChild(tabBar);
 
-  // Content
   const content = el("div", { class: "content" });
   app.appendChild(content);
 
@@ -899,7 +1132,6 @@ function canDeleteRecord(r) {
   if (!canEdit()) return false;
   return r.createdBy === state.user.name;
 }
-// ====== 多人事項 helpers ======
 function taskAssignees(r) {
   if (Array.isArray(r.persons) && r.persons.length) return r.persons;
   if (r.person) return [r.person];
@@ -922,12 +1154,10 @@ function taskProgress(r) {
   const done = taskCompletedBy(r).filter(n => assignees.includes(n)).length;
   return { total, done };
 }
-// 事項的「改」只允許負責人之一或交辦人
 function canEditTask(r) {
   if (!canEdit()) return false;
   return isMyTask(r) || r.createdBy === state.user.name;
 }
-// 我標記自己做完了
 async function markMyDone(r) {
   const name = state.user.name;
   const completedBy = [...taskCompletedBy(r)];
@@ -941,7 +1171,6 @@ async function markMyDone(r) {
     status: allDone ? "completed" : r.status,
   });
 }
-// 取消「我做完了」
 async function unmarkMyDone(r) {
   const name = state.user.name;
   const completedBy = taskCompletedBy(r).filter(n => n !== name);
@@ -959,7 +1188,6 @@ function renderDashboard(root) {
   const mStr = tomorrow();
   const thisMonth = ymStr(new Date());
 
-  // 今日臨時請假 (警示)
   const adhocToday = state.data.leaves.filter(r =>
     r.type === "adhoc" && inRange(tStr, r.startDate, r.endDate)
   );
@@ -975,7 +1203,6 @@ function renderDashboard(root) {
     });
   }
 
-  // Summary 數字
   const todayLeavePeople = new Set(state.data.leaves.filter(r =>
     inRange(tStr, r.startDate, r.endDate)
   ).map(r => r.person)).size;
@@ -1010,7 +1237,6 @@ function renderDashboard(root) {
   ]);
   root.appendChild(summary);
 
-  // 兩欄：今日 / 明日
   const twoCol = el("div", { class: "grid grid-2" });
   twoCol.appendChild(dayCard("今日", tStr));
   twoCol.appendChild(dayCard("明日", mStr));
@@ -1018,7 +1244,6 @@ function renderDashboard(root) {
 
   if (state.user.access === "leave-only") return;
 
-  // 本月費用概況
   const expenseCard = el("div", { class: "card" }, [
     el("h3", {}, [
       "本月費用執行",
@@ -1032,14 +1257,12 @@ function renderDashboard(root) {
   ]);
   root.appendChild(expenseCard);
 
-  // 本月加班排行
   const otByPerson = {};
   state.data.overtime.filter(r => isDateInMonth(r.date, thisMonth)).forEach(r => {
     otByPerson[r.person] = (otByPerson[r.person] || 0) + (Number(r.hours) || 0);
   });
   const otRank = Object.entries(otByPerson).sort((a, b) => b[1] - a[1]);
 
-  // 待追蹤清單：協理/副理看全團隊，其他人只看自己交辦的
   const isManager = state.user.role === "副理" || state.user.role === "協理";
   const myFollowups = state.data.tasks
     .filter(r => r.status !== "completed"
@@ -1050,7 +1273,6 @@ function renderDashboard(root) {
       const order = { "overdue": 0, "due-soon": 1, "follow-up": 2 };
       return (order[ra] ?? 9) - (order[rb] ?? 9);
     });
-  // 我負責的（未完成、且我還沒標記完成）
   const myOwn = state.data.tasks
     .filter(r => r.status !== "completed" && isMyTask(r) && !isCompletedByMe(r))
     .sort((a, b) => (a.dueDate || "9999") > (b.dueDate || "9999") ? 1 : -1)
@@ -1109,7 +1331,7 @@ function dayCard(title, dateStr) {
     items.push(el("div", { class: cls }, [
       el("div", { class: "main" }, [
         el("div", { class: "title-line" }, [
-          "📅 ", r.person, "　", r.leaveType, "・", periodTxt,
+          "📅 ", r.person, " ", r.leaveType, "・", periodTxt,
         ]),
         r.reason ? el("div", { class: "meta" }, r.reason) : null,
         el("div", { class: "meta-chips" }, [
@@ -1126,7 +1348,7 @@ function dayCard(title, dateStr) {
       items.push(el("div", { class: "list-item today" }, [
         el("div", { class: "main" }, [
           el("div", { class: "title-line" }, [
-            "⏱ ", r.person, "　加班 ", r.hours, " 小時",
+            "⏱ ", r.person, " 加班 ", r.hours, " 小時",
           ]),
           el("div", { class: "meta" }, metaTxt),
           el("div", { class: "meta-chips" }, [deptChip(r.department)]),
@@ -1139,7 +1361,7 @@ function dayCard(title, dateStr) {
       items.push(el("div", { class: "list-item today" }, [
         el("div", { class: "main" }, [
           el("div", { class: "title-line" }, [
-            "🚶 ", r.person, "　外出", r.location ? "・" + r.location : "",
+            "🚶 ", r.person, " 外出", r.location ? "・" + r.location : "",
           ]),
           metaTxt ? el("div", { class: "meta" }, metaTxt) : null,
           el("div", { class: "meta-chips" }, [deptChip(r.department)]),
@@ -1234,30 +1456,15 @@ function leaveForm(existing) {
     if (existing) data.id = existing.id;
     data.person = data.person || state.user.name;
     data.department = staffByName(data.person)?.dept || state.user.dept;
-    await saveDoc("leaves", data);
+    const saved = await saveDoc("leaves", data);
+    if (!saved) return;
 
-    // 若為「新增（非編輯）」且類型是「臨時請假」→ 推播到 LINE 群
-    if (!existing && data.type === "adhoc") {
-      try {
-        const timeTxt = (data.period === "指定時段" && data.startTime)
-          ? `${data.period}（${data.startTime}-${data.endTime}）` : data.period;
-        const dateTxt = data.endDate && data.endDate !== data.startDate
-          ? `${data.startDate} ~ ${data.endDate}` : data.startDate;
-        const lineText =
-          `🚨 臨時請假通報\n` +
-          `${data.person}（${data.department}）\n` +
-          `${dateTxt}・${timeTxt}・${data.leaveType}\n` +
-          (data.reason ? `事由：${data.reason}\n` : "") +
-          `🔗 https://a0922019118-code.github.io/gqc-stats/`;
-        fetch("https://gqc-line-bot.betty-588.workers.dev/notify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: lineText }),
-        }).then(r => r.json()).then(res => {
-          if (res.ok) toast("已登記並通知 LINE 群");
-          else toast("LINE 通知失敗（資料已存）");
-        }).catch(() => toast("LINE 通知失敗（資料已存）"));
-      } catch (err) { console.error("LINE notify error:", err); }
+    if (data.type === "adhoc" && (!existing || existing.type !== "adhoc")) {
+      const lineText = buildLeaveLineText(data);
+      e.target.reset();
+      if (existing) { editingLeaveId = null; render(); }
+      await notifyLineViaLiff(lineText);
+      return;
     }
 
     e.target.reset();
@@ -1342,9 +1549,6 @@ function leaveSummary() {
 }
 function leaveDaysInMonth(r, month) {
   let s = r.startDate, e = r.endDate || r.startDate;
-  if (!s || !s.startsWith(month.slice(0, 4))) {
-    // allow cross-year slim check
-  }
   const monthStart = month + "-01";
   const [y, m] = month.split("-").map(Number);
   const monthEnd = new Date(y, m, 0).toISOString().slice(0, 10);
@@ -1390,9 +1594,9 @@ function leaveList() {
           return el("div", { class: "list-item" }, [
             el("div", { class: "main" }, [
               el("div", { class: "title-line" }, [
-                r.person, "　", r.leaveType, "・", r.period,
+                r.person, " ", r.leaveType, "・", r.period,
                 (r.period === "指定時段" && r.startTime) ? "（" + r.startTime + "-" + r.endTime + "）" : "",
-                "　", el("span", { style: "color:var(--text-2);font-weight:400;" }, fmtDateRange(r.startDate, r.endDate)),
+                " ", el("span", { style: "color:var(--text-2);font-weight:400;" }, fmtDateRange(r.startDate, r.endDate)),
               ]),
               r.reason ? el("div", { class: "meta" }, r.reason) : null,
               el("div", { class: "meta-chips" }, [
@@ -1403,6 +1607,7 @@ function leaveList() {
               ]),
             ]),
             canEdit() ? el("div", { class: "actions" }, [
+              isAdhoc ? el("button", { class: "btn btn-sm", onclick: () => resendLineNotification(buildLeaveLineText(r)), title: "傳送到 LINE 群組" }, "傳 LINE") : null,
               el("button", { class: "btn btn-sm", onclick: () => { editingLeaveId = r.id; render(); } }, "改"),
               canDeleteRecord(r) ? el("button", { class: "btn btn-sm btn-danger", onclick: async () => {
                 if (confirmDel()) await deleteDoc("leaves", r.id);
@@ -1542,7 +1747,7 @@ function overtimeList() {
         return el("div", { class: "list-item" }, [
           el("div", { class: "main" }, [
             el("div", { class: "title-line" }, [
-              r.person, "　", fmtDate(r.date), "　",
+              r.person, " ", fmtDate(r.date), " ",
               el("span", { style: "color:var(--text-2);font-weight:400;" },
                 `${r.startTime}-${r.endTime}（${Number(r.hours || 0).toFixed(1)}h）`),
             ]),
@@ -1585,27 +1790,14 @@ function outingForm(existing) {
     data.person = data.person || state.user.name;
     data.department = staffByName(data.person)?.dept || state.user.dept;
     if (existing) data.id = existing.id;
-    await saveDoc("outings", data);
+    const saved = await saveDoc("outings", data);
+    if (!saved) return;
 
-    // 新增外出（非編輯、非勾返回）→ 推播到 LINE 群
     if (!existing && !data.returned) {
-      try {
-        const lineText =
-          `🚶 外出通報\n` +
-          `${data.person}（${data.department}）\n` +
-          `${data.date} ${data.startTime}-${data.endTime}\n` +
-          `📍 ${data.location}\n` +
-          (data.reason ? `事由：${data.reason}\n` : "") +
-          `🔗 https://a0922019118-code.github.io/gqc-stats/`;
-        fetch("https://gqc-line-bot.betty-588.workers.dev/notify", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text: lineText }),
-        }).then(r => r.json()).then(res => {
-          if (res.ok) toast("已登記並通知 LINE 群");
-          else toast("LINE 通知失敗（資料已存）");
-        }).catch(() => toast("LINE 通知失敗（資料已存）"));
-      } catch (err) { console.error("LINE notify error:", err); }
+      const lineText = buildOutingLineText(data);
+      e.target.reset();
+      await notifyLineViaLiff(lineText);
+      return;
     }
 
     e.target.reset();
@@ -1691,7 +1883,7 @@ function outingList() {
       return el("div", { class: "list-item" }, [
         el("div", { class: "main" }, [
           el("div", { class: "title-line" }, [
-            r.person, "　", fmtDate(r.date), "　",
+            r.person, " ", fmtDate(r.date), " ",
             el("span", { style: "color:var(--text-2);font-weight:400;" },
               `${r.startTime || ""}${r.endTime ? "-" + r.endTime : ""}`),
           ]),
@@ -1705,6 +1897,7 @@ function outingList() {
           ]),
         ]),
         canEdit() ? el("div", { class: "actions" }, [
+          !r.returned ? el("button", { class: "btn btn-sm", onclick: () => resendLineNotification(buildOutingLineText(r)), title: "傳送到 LINE 群組" }, "傳 LINE") : null,
           el("button", { class: "btn btn-sm", onclick: () => { editingOutingId = r.id; render(); } }, "改"),
           canDeleteRecord(r) ? el("button", { class: "btn btn-sm btn-danger", onclick: async () => {
             if (confirmDel()) await deleteDoc("outings", r.id);
@@ -1824,7 +2017,7 @@ function expenseList() {
       return el("div", { class: "list-item" }, [
         el("div", { class: "main" }, [
           el("div", { class: "title-line" }, [
-            fmtDate(r.date), "　", r.category, "　",
+            fmtDate(r.date), " ", r.category, " ",
             el("span", { style: "color:var(--primary);font-weight:700;" }, "$" + Number(r.amount || 0).toLocaleString()),
           ]),
           el("div", { class: "meta" }, [
@@ -1861,7 +2054,6 @@ function taskForm(existing) {
 
   const teamMembers = STAFF.filter(s => s.access === "all");
 
-  // 複選 checkbox 區塊
   const chkWrap = el("div", { id: "task-persons-wrap", style: "display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px;padding:8px;background:var(--surface-2);border-radius:var(--radius-sm);" });
   teamMembers.forEach(s => {
     const chk = el("label", {
@@ -1897,17 +2089,15 @@ function taskForm(existing) {
     const persons = fd.getAll("persons");
     if (persons.length === 0) { toast("請至少選一個負責人"); return; }
     if (data.dueDate && data.startDate && data.dueDate < data.startDate) { toast("到期日要在開始日之後"); return; }
-    // 部門
     const depts = [...new Set(persons.map(n => staffByName(n)?.dept).filter(Boolean))];
     data.department = depts.length === 1 ? depts[0] : "跨部門";
     data.persons = persons;
-    data.person = persons[0]; // 相容舊欄位（看板/CSV 用）
+    data.person = persons[0];
     data.lastTouched = new Date().toISOString();
     if (existing) {
       data.id = existing.id;
       if (existing.createdBy) data.createdBy = existing.createdBy;
       if (existing.createdAt) data.createdAt = existing.createdAt;
-      // 保留已完成清單，但剔除不在 persons 中的
       if (existing.completedBy) {
         data.completedBy = existing.completedBy.filter(n => persons.includes(n));
       }
@@ -1950,9 +2140,7 @@ function taskForm(existing) {
   ]);
 }
 
-// 事項「追進度」：自製小彈窗輸入（Artifact 沙箱擋 prompt）
 function bumpTask(r) {
-  // 若已有彈窗先清掉
   const old = document.getElementById("bump-overlay");
   if (old) old.remove();
 
@@ -1993,7 +2181,6 @@ function bumpTask(r) {
   setTimeout(() => ta.focus(), 50);
 }
 
-// 事項狀態判斷：回傳 { kind, label, cls } 或 null
 function taskReminder(r) {
   if (r.status === "completed") return null;
   const t = today();
@@ -2003,7 +2190,6 @@ function taskReminder(r) {
     if (diff <= 7) return { kind: "due-soon", label: "本週到期", cls: "chip-adhoc" };
     return null;
   }
-  // 沒壓到期日 → 看 5 天週期
   const last = r.lastTouched || r.createdAt;
   if (!last) return null;
   const days = (Date.now() - new Date(last).getTime()) / 86400000;
@@ -2052,7 +2238,6 @@ function taskList() {
       download(`事項_${today()}.csv`, toCSV(state.data.tasks, cols));
     } }, "匯出 CSV"),
   ]);
-  const t = today();
   const rows = state.data.tasks
     .filter(r => !taskFilter.dept || r.department === taskFilter.dept)
     .filter(r => !taskFilter.person || taskAssignees(r).includes(taskFilter.person))
@@ -2078,7 +2263,6 @@ function taskList() {
       const personLine = isMulti
         ? `負責：${assignees.length} 人（${prog.done}/${prog.total} 完成）`
         : "負責：" + (assignees[0] || "");
-      // 展開每人狀態
       const perPersonList = isMulti ? el("div", { style: "display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;" },
         assignees.map(n => {
           const done = taskCompletedBy(r).includes(n) || r.status === "completed";
@@ -2106,10 +2290,8 @@ function taskList() {
           ]),
         ]),
         canEdit() ? el("div", { class: "actions" }, [
-          // 我是負責人之一、尚未標記完成 → 「我做完了」
           (isMyTask(r) && !isCompletedByMe(r) && r.status !== "completed")
             ? el("button", { class: "btn btn-sm btn-primary", onclick: () => markMyDone(r), title: "標記自己已完成" }, "✅ 我做完了") : null,
-          // 我已標記但想取消
           (isMyTask(r) && isCompletedByMe(r) && r.status !== "completed")
             ? el("button", { class: "btn btn-sm", onclick: () => unmarkMyDone(r), title: "取消我的完成標記" }, "↺ 取消完成") : null,
           r.status !== "completed" ? el("button", { class: "btn btn-sm", onclick: () => bumpTask(r), title: "追進度 / 重設追蹤時間" }, "追") : null,
@@ -2138,8 +2320,9 @@ function option(value, text, selected) {
 
 // ============ 啟動 ============
 (async function () {
-  render();         // 先畫出登入畫面
-  await initDb();   // 連 Firebase，監聽登入狀態；登入後會自動 render
+  render();
+  initLiff();
+  await initDb();
 })();
 </script>
 </body>
